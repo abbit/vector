@@ -3,6 +3,7 @@ use std::{
     future::ready,
     num::NonZeroUsize,
     sync::{Arc, LazyLock, Mutex},
+    thread,
     time::Instant,
 };
 
@@ -99,6 +100,69 @@ struct Builder<'a> {
     extra_context: ExtraContext,
     utilization_emitter: Option<UtilizationEmitter>,
     utilization_registry: UtilizationRegistry,
+}
+
+struct PendingTransformBuild {
+    key: ComponentKey,
+    transform: TransformOuter<OutputId>,
+    input_definitions: Vec<(OutputId, Definition)>,
+}
+
+fn transform_outputs_for_build(
+    build: &PendingTransformBuild,
+    enrichment_tables: &vector_lib::enrichment::TableRegistry,
+    schema: crate::config::schema::Options,
+) -> Vec<TransformOutput> {
+    build.transform.inner.outputs(
+        &TransformContext {
+            enrichment_tables: enrichment_tables.clone(),
+            metrics_storage: METRICS_STORAGE.clone(),
+            schema,
+            ..Default::default()
+        },
+        &build.input_definitions,
+    )
+}
+
+fn precompute_transform_outputs(
+    builds: &[PendingTransformBuild],
+    enrichment_tables: &vector_lib::enrichment::TableRegistry,
+    schema: crate::config::schema::Options,
+) -> Vec<Vec<TransformOutput>> {
+    let build_count = builds.len();
+    let parallelism = (*TRANSFORM_CONCURRENCY_LIMIT).clamp(1, build_count.max(1));
+
+    if parallelism == 1 || build_count <= 1 {
+        return builds
+            .iter()
+            .map(|build| transform_outputs_for_build(build, enrichment_tables, schema))
+            .collect();
+    }
+
+    let chunk_size = build_count.div_ceil(parallelism);
+
+    thread::scope(|scope| {
+        let handles = builds
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|build| transform_outputs_for_build(build, enrichment_tables, schema))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .expect("transform output precomputation panicked")
+            })
+            .collect()
+    })
 }
 
 impl<'a> Builder<'a> {
@@ -448,6 +512,7 @@ impl<'a> Builder<'a> {
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
     ) {
         let mut definition_cache = HashMap::default();
+        let mut builds = Vec::new();
 
         for (key, transform) in self
             .config
@@ -471,16 +536,33 @@ impl<'a> Builder<'a> {
                 }
             };
 
+            builds.push(PendingTransformBuild {
+                key: key.clone(),
+                transform: transform.clone(),
+                input_definitions,
+            });
+        }
+
+        let transform_outputs =
+            precompute_transform_outputs(&builds, enrichment_tables, self.config.schema);
+
+        for (build, outputs) in builds.into_iter().zip(transform_outputs) {
             let span = error_span!(
                 "transform",
                 component_kind = "transform",
-                component_id = %key.id(),
-                component_type = %transform.inner.get_component_name(),
+                component_id = %build.key.id(),
+                component_type = %build.transform.inner.get_component_name(),
             );
 
-            self.build_instrumented_transform(key, transform, enrichment_tables, input_definitions)
-                .instrument(span)
-                .await;
+            self.build_instrumented_transform(
+                &build.key,
+                &build.transform,
+                enrichment_tables,
+                build.input_definitions,
+                outputs,
+            )
+            .instrument(span)
+            .await;
         }
     }
 
@@ -490,6 +572,7 @@ impl<'a> Builder<'a> {
         transform: &TransformOuter<OutputId>,
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
         input_definitions: Vec<(OutputId, Definition)>,
+        transform_outputs: Vec<TransformOutput>,
     ) {
         let merged_definition: Definition = input_definitions
             .iter()
@@ -499,21 +582,11 @@ impl<'a> Builder<'a> {
             .unwrap_or_else(Definition::any);
 
         // Create a map of the outputs to the list of possible definitions from those outputs.
-        let schema_definitions = transform
-            .inner
-            .outputs(
-                &TransformContext {
-                    enrichment_tables: enrichment_tables.clone(),
-                    metrics_storage: METRICS_STORAGE.clone(),
-                    schema: self.config.schema,
-                    ..Default::default()
-                },
-                &input_definitions,
-            )
-            .into_iter()
+        let schema_definitions = transform_outputs
+            .iter()
             .map(|output| {
                 let definitions = output.schema_definitions(self.config.schema.enabled);
-                (output.port, definitions)
+                (output.port.clone(), definitions)
             })
             .collect::<HashMap<_, _>>();
 
@@ -542,7 +615,7 @@ impl<'a> Builder<'a> {
             },
         };
 
-        let node = TransformNode::from_parts(key.clone(), &context, transform, &input_definitions);
+        let node = TransformNode::from_parts(key.clone(), &context, transform, transform_outputs);
 
         let transform = match transform
             .inner
@@ -1203,14 +1276,14 @@ impl TransformNode {
         key: ComponentKey,
         context: &TransformContext,
         transform: &TransformOuter<OutputId>,
-        schema_definition: &[(OutputId, Definition)],
+        outputs: Vec<TransformOutput>,
     ) -> Self {
         Self {
             key,
             typetag: transform.inner.get_component_name(),
             inputs: transform.inputs.clone(),
             input_details: transform.inner.input(),
-            outputs: transform.inner.outputs(context, schema_definition),
+            outputs,
             enable_concurrency: transform.inner.enable_concurrency(),
             cpu_ns: context.cpu_ns.clone(),
         }
