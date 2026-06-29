@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     future::ready,
     num::NonZeroUsize,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Instant,
 };
@@ -139,37 +142,72 @@ fn precompute_transform_outputs(
     let build_count = builds.len();
     let parallelism = (*TRANSFORM_CONCURRENCY_LIMIT).clamp(1, build_count.max(1));
 
-    if parallelism == 1 || build_count <= 1 {
+    precompute_transform_outputs_with_parallelism(builds, enrichment_tables, schema, parallelism)
+}
+
+fn precompute_transform_outputs_with_parallelism(
+    builds: &[PendingTransformBuild],
+    enrichment_tables: &vector_lib::enrichment::TableRegistry,
+    schema: crate::config::schema::Options,
+    parallelism: usize,
+) -> Vec<Vec<TransformOutput>> {
+    let build_count = builds.len();
+
+    if build_count == 0 {
+        return Vec::new();
+    }
+
+    let parallelism = parallelism.clamp(1, build_count);
+
+    if parallelism == 1 {
         return builds
             .iter()
             .map(|build| transform_outputs_for_build(build, enrichment_tables, schema))
             .collect();
     }
 
-    let chunk_size = build_count.div_ceil(parallelism);
+    let next_build = AtomicUsize::new(0);
+    let results = (0..build_count)
+        .map(|_| Mutex::new(None))
+        .collect::<Vec<_>>();
 
     thread::scope(|scope| {
-        let handles = builds
-            .chunks(chunk_size)
-            .map(|chunk| {
+        let handles = (0..parallelism)
+            .map(|_| {
+                let next_build = &next_build;
+                let results = &results;
                 scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|build| transform_outputs_for_build(build, enrichment_tables, schema))
-                        .collect::<Vec<_>>()
+                    loop {
+                        let build_index = next_build.fetch_add(1, Ordering::Relaxed);
+                        let Some(build) = builds.get(build_index) else {
+                            break;
+                        };
+
+                        let outputs = transform_outputs_for_build(build, enrichment_tables, schema);
+                        *results[build_index]
+                            .lock()
+                            .expect("transform output result lock poisoned") = Some(outputs);
+                    }
                 })
             })
             .collect::<Vec<_>>();
 
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                handle
-                    .join()
-                    .expect("transform output precomputation panicked")
-            })
-            .collect()
-    })
+        for handle in handles {
+            handle
+                .join()
+                .expect("transform output precomputation panicked");
+        }
+    });
+
+    results
+        .into_iter()
+        .map(|result| {
+            result
+                .into_inner()
+                .expect("transform output result lock poisoned")
+                .expect("transform output missing after precomputation")
+        })
+        .collect()
 }
 
 fn input_definitions_from_output_cache(
@@ -1687,5 +1725,38 @@ mod tests {
             .map(|(input, _)| input.to_string())
             .collect::<Vec<_>>();
         assert_eq!(t4_inputs, ["t2", "t3"]);
+    }
+
+    #[test]
+    fn precompute_transform_outputs_preserves_build_order() {
+        let builds = ["t1", "t2", "t3"]
+            .into_iter()
+            .map(|key| PendingTransformBuild {
+                key: key.into(),
+                transform: TransformOuter::new([OutputId::from("in")], CountingTransformConfig {}),
+                input_definitions: vec![(key.into(), Definition::default_legacy_namespace())],
+            })
+            .collect::<Vec<_>>();
+
+        let outputs = precompute_transform_outputs_with_parallelism(
+            &builds,
+            &vector_lib::enrichment::TableRegistry::default(),
+            Default::default(),
+            2,
+        );
+
+        let output_inputs = outputs
+            .iter()
+            .map(|outputs| {
+                outputs[0]
+                    .schema_definitions(true)
+                    .keys()
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(output_inputs, ["t1", "t2", "t3"]);
     }
 }
