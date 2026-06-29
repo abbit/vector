@@ -41,7 +41,7 @@ use vector_vrl_metrics::MetricsStorage;
 use super::{
     BuiltBuffer, ConfigDiff,
     fanout::{self, Fanout},
-    schema,
+    schema::{self, ComponentContainer},
     task::{Task, TaskOutput, TaskResult},
 };
 use crate::{
@@ -108,6 +108,13 @@ struct PendingTransformBuild {
     input_definitions: Vec<(OutputId, Definition)>,
 }
 
+struct PreparedTransformBuild {
+    key: ComponentKey,
+    transform: TransformOuter<OutputId>,
+    input_definitions: Vec<(OutputId, Definition)>,
+    transform_outputs: Vec<TransformOutput>,
+}
+
 fn transform_outputs_for_build(
     build: &PendingTransformBuild,
     enrichment_tables: &vector_lib::enrichment::TableRegistry,
@@ -163,6 +170,149 @@ fn precompute_transform_outputs(
             })
             .collect()
     })
+}
+
+fn input_definitions_from_output_cache(
+    inputs: &[OutputId],
+    config: &Config,
+    transform_outputs: &HashMap<ComponentKey, Vec<TransformOutput>>,
+) -> Result<Option<Vec<(OutputId, Definition)>>, schema::Error> {
+    if inputs.is_empty() {
+        return Ok(Some(vec![]));
+    }
+
+    let mut definitions = Vec::new();
+
+    for input in inputs {
+        let key = &input.component;
+
+        if let Ok(maybe_output) = config.source_output_for_port(key, &input.port) {
+            let mut source_definitions = input.with_definitions(
+                maybe_output
+                    .unwrap_or_else(|| {
+                        unreachable!(
+                            "source output misconfigured - output for port {:?} missing",
+                            &input.port
+                        )
+                    })
+                    .schema_definition(config.schema.enabled),
+            );
+
+            if contains_never(&source_definitions) {
+                return Err(schema::Error::ContainsNever);
+            }
+
+            definitions.append(&mut source_definitions);
+        }
+
+        if config.transform_inputs(key).is_some() {
+            let Some(outputs) = transform_outputs.get(key) else {
+                return Ok(None);
+            };
+
+            let mut transform_definitions = input.with_definitions(
+                outputs
+                    .iter()
+                    .find(|output| output.port == input.port)
+                    .unwrap_or_else(|| {
+                        unreachable!(
+                            "transform output misconfigured - output for port {:?} missing",
+                            &input.port
+                        )
+                    })
+                    .schema_definitions(config.schema.enabled)
+                    .values()
+                    .cloned(),
+            );
+
+            if contains_never(&transform_definitions) {
+                return Err(schema::Error::ContainsNever);
+            }
+
+            definitions.append(&mut transform_definitions);
+        }
+    }
+
+    Ok(Some(definitions))
+}
+
+fn prepare_transform_builds(
+    config: &Config,
+    diff: &ConfigDiff,
+    enrichment_tables: &vector_lib::enrichment::TableRegistry,
+) -> Result<Vec<PreparedTransformBuild>, schema::Error> {
+    let mut pending = config
+        .transforms()
+        .filter(|(key, _)| diff.transforms.contains_new(key))
+        .map(|(key, transform)| (key.clone(), transform.clone()))
+        .collect::<Vec<_>>();
+    let mut transform_outputs = HashMap::new();
+    let mut prepared = HashMap::new();
+
+    while !pending.is_empty() {
+        let mut wave = Vec::new();
+        let mut remaining = Vec::new();
+
+        for (key, transform) in pending {
+            match input_definitions_from_output_cache(
+                &transform.inputs,
+                config,
+                &transform_outputs,
+            )? {
+                Some(input_definitions) => {
+                    wave.push(PendingTransformBuild {
+                        key,
+                        transform,
+                        input_definitions,
+                    });
+                }
+                None => remaining.push((key, transform)),
+            }
+        }
+
+        if wave.is_empty() {
+            let (key, transform) = remaining.remove(0);
+            let mut definition_cache = HashMap::default();
+            let input_definitions = schema::input_definitions(
+                &transform.inputs,
+                config,
+                enrichment_tables.clone(),
+                &mut definition_cache,
+            )?;
+            wave.push(PendingTransformBuild {
+                key,
+                transform,
+                input_definitions,
+            });
+        }
+
+        let wave_outputs = precompute_transform_outputs(&wave, enrichment_tables, config.schema);
+
+        for (build, outputs) in wave.into_iter().zip(wave_outputs) {
+            transform_outputs.insert(build.key.clone(), outputs.clone());
+            prepared.insert(
+                build.key.clone(),
+                PreparedTransformBuild {
+                    key: build.key,
+                    transform: build.transform,
+                    input_definitions: build.input_definitions,
+                    transform_outputs: outputs,
+                },
+            );
+        }
+
+        pending = remaining;
+    }
+
+    Ok(config
+        .transforms()
+        .filter(|(key, _)| diff.transforms.contains_new(key))
+        .map(|(key, _)| {
+            prepared
+                .remove(key)
+                .expect("all pending transform builds must be prepared")
+        })
+        .collect())
 }
 
 impl<'a> Builder<'a> {
@@ -511,55 +661,30 @@ impl<'a> Builder<'a> {
         &mut self,
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
     ) {
-        let mut definition_cache = HashMap::default();
-        let mut builds = Vec::new();
+        let builds = match prepare_transform_builds(self.config, self.diff, enrichment_tables) {
+            Ok(builds) => builds,
+            Err(_) => return,
+        };
 
-        for (key, transform) in self
-            .config
-            .transforms()
-            .filter(|(key, _)| self.diff.transforms.contains_new(key))
-        {
+        for build in builds {
+            let key = &build.key;
+            let transform = &build.transform;
+
             debug!(component_id = %key, "Building new transform.");
 
-            let input_definitions = match schema::input_definitions(
-                &transform.inputs,
-                self.config,
-                enrichment_tables.clone(),
-                &mut definition_cache,
-            ) {
-                Ok(definitions) => definitions,
-                Err(_) => {
-                    // We have received an error whilst retrieving the definitions,
-                    // there is no point in continuing.
-
-                    return;
-                }
-            };
-
-            builds.push(PendingTransformBuild {
-                key: key.clone(),
-                transform: transform.clone(),
-                input_definitions,
-            });
-        }
-
-        let transform_outputs =
-            precompute_transform_outputs(&builds, enrichment_tables, self.config.schema);
-
-        for (build, outputs) in builds.into_iter().zip(transform_outputs) {
             let span = error_span!(
                 "transform",
                 component_kind = "transform",
                 component_id = %build.key.id(),
-                component_type = %build.transform.inner.get_component_name(),
+                component_type = %transform.inner.get_component_name(),
             );
 
             self.build_instrumented_transform(
                 &build.key,
-                &build.transform,
+                transform,
                 enrichment_tables,
                 build.input_definitions,
-                outputs,
+                build.transform_outputs,
             )
             .instrument(span)
             .await;
@@ -1260,6 +1385,12 @@ const fn filter_events_type(events: &EventArray, data_type: DataType) -> bool {
     }
 }
 
+fn contains_never(transform_definitions: &[(OutputId, Definition)]) -> bool {
+    transform_definitions
+        .iter()
+        .any(|(_, definition)| definition.event_kind().is_never())
+}
+
 #[derive(Debug, Clone)]
 struct TransformNode {
     key: ComponentKey,
@@ -1434,5 +1565,127 @@ impl Runner {
         }
 
         Ok(TaskOutput::Transform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde::{Deserialize, Serialize};
+    use vector_lib::{
+        config::{Input, LogNamespace},
+        configurable::NamedComponent,
+        transform::{FunctionTransform, OutputBuffer},
+    };
+
+    use super::*;
+    use crate::{
+        config::{ConfigBuilder, GenerateConfig},
+        event::Event,
+        test_util::mock::{basic_sink, basic_source},
+    };
+
+    static OUTPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+    struct CountingTransformConfig {}
+
+    impl NamedComponent for CountingTransformConfig {
+        fn get_component_name(&self) -> &'static str {
+            "test_counting"
+        }
+    }
+
+    impl GenerateConfig for CountingTransformConfig {
+        fn generate_config() -> toml::Value {
+            toml::Value::try_from(Self {}).unwrap()
+        }
+    }
+
+    #[async_trait]
+    #[typetag::serde(name = "test_counting")]
+    impl crate::config::TransformConfig for CountingTransformConfig {
+        async fn build(&self, _: &TransformContext) -> crate::Result<Transform> {
+            Ok(Transform::function(CountingTransform))
+        }
+
+        fn input(&self) -> Input {
+            Input::all()
+        }
+
+        fn outputs(
+            &self,
+            _: &TransformContext,
+            input_definitions: &[(OutputId, Definition)],
+        ) -> Vec<TransformOutput> {
+            OUTPUT_CALLS.fetch_add(1, Ordering::SeqCst);
+            vec![TransformOutput::new(
+                DataType::all_bits(),
+                input_definitions.iter().cloned().collect(),
+            )]
+        }
+
+        fn outputs_shape(
+            &self,
+            _key: ComponentKey,
+            _global_log_namespace: LogNamespace,
+        ) -> Vec<TransformOutput> {
+            vec![TransformOutput::new(
+                DataType::all_bits(),
+                Default::default(),
+            )]
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingTransform;
+
+    impl FunctionTransform for CountingTransform {
+        fn transform(&mut self, output: &mut OutputBuffer, event: Event) {
+            output.push(event);
+        }
+    }
+
+    #[test]
+    fn prepare_transform_builds_computes_each_transform_output_once() {
+        OUTPUT_CALLS.store(0, Ordering::SeqCst);
+
+        let mut config = ConfigBuilder::default();
+        config.add_source("in", basic_source().1);
+        config.add_transform("t1", &["in"], CountingTransformConfig {});
+        config.add_transform("t2", &["t1"], CountingTransformConfig {});
+        config.add_transform("t3", &["t1"], CountingTransformConfig {});
+        config.add_transform("t4", &["t2", "t3"], CountingTransformConfig {});
+        config.add_sink("out", &["t4"], basic_sink(10).1);
+        let config = config.build().unwrap();
+        let diff = ConfigDiff::initial(&config);
+
+        let builds = prepare_transform_builds(
+            &config,
+            &diff,
+            &vector_lib::enrichment::TableRegistry::default(),
+        )
+        .unwrap();
+
+        assert_eq!(builds.len(), 4);
+        assert_eq!(OUTPUT_CALLS.load(Ordering::SeqCst), 4);
+
+        let build_keys = builds
+            .iter()
+            .map(|build| build.key.id().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(build_keys, ["t1", "t2", "t3", "t4"]);
+
+        let t4_inputs = builds
+            .iter()
+            .find(|build| build.key.id() == "t4")
+            .unwrap()
+            .input_definitions
+            .iter()
+            .map(|(input, _)| input.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(t4_inputs, ["t2", "t3"]);
     }
 }
