@@ -308,6 +308,9 @@ pub(super) fn validate_sink_expectations(
     // this sink.
     let input = sink.inner.input();
     let requirement = input.schema_requirement();
+    if requirement.is_empty() {
+        return Ok(());
+    }
 
     // Get all pipeline definitions feeding into this sink.
     let mut cache = HashMap::default();
@@ -440,17 +443,91 @@ impl ComponentContainer for Config {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
+    use async_trait::async_trait;
     use indexmap::IndexMap;
+    use serde::{Deserialize, Serialize};
     use similar_asserts::assert_eq;
     use vector_lib::{
-        config::{DataType, SourceOutput, TransformOutput},
+        config::{DataType, Input, LogNamespace, SourceOutput, TransformOutput},
+        configurable::NamedComponent,
         lookup::owned_value_path,
+        transform::{FunctionTransform, OutputBuffer},
     };
     use vrl::value::Kind;
 
     use super::*;
+    use crate::{
+        config::{ConfigBuilder, GenerateConfig, TransformConfig},
+        event::Event,
+        test_util::mock::{basic_sink, basic_source},
+        transforms::Transform,
+    };
+
+    static VALIDATION_OUTPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+    struct ValidationCountingTransformConfig {}
+
+    impl NamedComponent for ValidationCountingTransformConfig {
+        fn get_component_name(&self) -> &'static str {
+            "test_schema_counting"
+        }
+    }
+
+    impl GenerateConfig for ValidationCountingTransformConfig {
+        fn generate_config() -> toml::Value {
+            toml::Value::try_from(Self {}).unwrap()
+        }
+    }
+
+    #[async_trait]
+    #[typetag::serde(name = "test_schema_counting")]
+    impl TransformConfig for ValidationCountingTransformConfig {
+        async fn build(&self, _: &TransformContext) -> crate::Result<Transform> {
+            Ok(Transform::function(ValidationCountingTransform))
+        }
+
+        fn input(&self) -> Input {
+            Input::all()
+        }
+
+        fn outputs(
+            &self,
+            _: &TransformContext,
+            input_definitions: &[(OutputId, Definition)],
+        ) -> Vec<TransformOutput> {
+            VALIDATION_OUTPUT_CALLS.fetch_add(1, Ordering::SeqCst);
+            vec![TransformOutput::new(
+                DataType::all_bits(),
+                input_definitions.iter().cloned().collect(),
+            )]
+        }
+
+        fn outputs_shape(
+            &self,
+            _key: ComponentKey,
+            _global_log_namespace: LogNamespace,
+        ) -> Vec<TransformOutput> {
+            vec![TransformOutput::new(
+                DataType::all_bits(),
+                Default::default(),
+            )]
+        }
+    }
+
+    #[derive(Clone)]
+    struct ValidationCountingTransform;
+
+    impl FunctionTransform for ValidationCountingTransform {
+        fn transform(&mut self, output: &mut OutputBuffer, event: Event) {
+            output.push(event);
+        }
+    }
 
     #[test]
     fn test_expanded_definition() {
@@ -829,5 +906,28 @@ mod tests {
             .unwrap();
             assert_eq!(got, case.want, "{}", title);
         }
+    }
+
+    #[test]
+    fn validate_sink_expectations_skips_empty_requirements() {
+        let mut config = ConfigBuilder::default();
+        config.add_source("in", basic_source().1);
+        config.add_transform("transform", &["in"], ValidationCountingTransformConfig {});
+        config.add_sink("out", &["transform"], basic_sink(10).1);
+        let config = config.build().unwrap();
+
+        let key = ComponentKey::from("out");
+        let sink = config.sink(&key).unwrap();
+
+        VALIDATION_OUTPUT_CALLS.store(0, Ordering::SeqCst);
+        validate_sink_expectations(
+            &key,
+            sink,
+            &config,
+            vector_lib::enrichment::TableRegistry::default(),
+        )
+        .unwrap();
+
+        assert_eq!(VALIDATION_OUTPUT_CALLS.load(Ordering::SeqCst), 0);
     }
 }
