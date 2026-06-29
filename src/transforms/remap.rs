@@ -388,6 +388,23 @@ impl TransformConfig for RemapConfig {
         }
     }
 
+    fn outputs_shape(
+        &self,
+        _key: ComponentKey,
+        _global_log_namespace: LogNamespace,
+    ) -> Vec<TransformOutput> {
+        let default_output = TransformOutput::new(DataType::all_bits(), Default::default());
+
+        if self.reroute_dropped {
+            vec![
+                default_output,
+                TransformOutput::new(DataType::all_bits(), Default::default()).with_port(DROPPED),
+            ]
+        } else {
+            vec![default_output]
+        }
+    }
+
     fn enable_concurrency(&self) -> bool {
         true
     }
@@ -749,6 +766,20 @@ mod tests {
 
         let cloned = config.clone();
         assert_eq!(cloned.cache.lock().expect("cache poisoned").len(), 1);
+    }
+
+    #[test]
+    fn outputs_shape_does_not_compile_vrl() {
+        let config = RemapConfig {
+            source: Some(r#".foo = "bar""#.to_owned()),
+            ..Default::default()
+        };
+
+        let outputs = config.outputs_shape("remap".into(), LogNamespace::Legacy);
+
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].port, None);
+        assert_eq!(config.cache.lock().expect("cache poisoned").len(), 0);
     }
 
     #[test]

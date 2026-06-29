@@ -6,8 +6,8 @@ use vector_lib::{
 use crate::{
     conditions::{AnyCondition, Condition, ConditionConfig, VrlConfig},
     config::{
-        DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        ComponentKey, DataType, GenerateConfig, Input, LogNamespace, OutputId, TransformConfig,
+        TransformContext, TransformOutput,
     },
     event::Event,
     schema,
@@ -164,6 +164,28 @@ impl TransformConfig for RouteConfig {
                     clone_input_definitions(input_definitions),
                 )
                 .with_port(UNMATCHED_ROUTE),
+            );
+        }
+        result
+    }
+
+    fn outputs_shape(
+        &self,
+        _key: ComponentKey,
+        _global_log_namespace: LogNamespace,
+    ) -> Vec<TransformOutput> {
+        let mut result: Vec<TransformOutput> = self
+            .route
+            .keys()
+            .map(|output_name| {
+                TransformOutput::new(DataType::all_bits(), Default::default())
+                    .with_port(output_name)
+            })
+            .collect();
+        if self.reroute_unmatched {
+            result.push(
+                TransformOutput::new(DataType::all_bits(), Default::default())
+                    .with_port(UNMATCHED_ROUTE),
             );
         }
         result

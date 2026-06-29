@@ -6,8 +6,8 @@ use std::{
 use indexmap::{IndexMap, set::IndexSet};
 
 use super::{
-    ComponentKey, DataType, OutputId, SinkOuter, SourceOuter, SourceOutput, TransformContext,
-    TransformOuter, TransformOutput, WildcardMatching, schema,
+    ComponentKey, DataType, OutputId, SinkOuter, SourceOuter, SourceOutput, TransformOuter,
+    TransformOutput, WildcardMatching, schema,
 };
 
 #[derive(Debug, Clone)]
@@ -111,13 +111,9 @@ impl Graph {
                 id.clone(),
                 Node::Transform {
                     in_ty: transform.inner.input().data_type(),
-                    outputs: transform.inner.outputs(
-                        &TransformContext {
-                            schema,
-                            ..Default::default()
-                        },
-                        &[(id.into(), schema::Definition::any())],
-                    ),
+                    outputs: transform
+                        .inner
+                        .outputs_shape(id.clone(), schema.log_namespace()),
                 },
             );
         }

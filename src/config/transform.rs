@@ -241,6 +241,29 @@ pub trait TransformConfig: DynClone + NamedComponent + core::fmt::Debug + Send +
         input_definitions: &[(OutputId, schema::Definition)],
     ) -> Vec<TransformOutput>;
 
+    /// Gets the shape of outputs exposed by this transform without requiring
+    /// schema inference.
+    ///
+    /// This is used by topology shape validation and glob expansion when only
+    /// output ports and data types are needed. Transforms that perform expensive
+    /// schema inference should override this method.
+    fn outputs_shape(
+        &self,
+        key: ComponentKey,
+        global_log_namespace: LogNamespace,
+    ) -> Vec<TransformOutput> {
+        self.outputs(
+            &TransformContext {
+                schema: SchemaOptions {
+                    log_namespace: Some(global_log_namespace.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &[(key.into(), schema::Definition::any())],
+        )
+    }
+
     /// Validates that the configuration of the transform is valid.
     ///
     /// This would generally be where logical conditions were checked, such as ensuring a transform
@@ -294,16 +317,7 @@ pub fn get_transform_output_ids<T: TransformConfig + ?Sized>(
     global_log_namespace: LogNamespace,
 ) -> impl Iterator<Item = OutputId> + '_ {
     transform
-        .outputs(
-            &TransformContext {
-                schema: SchemaOptions {
-                    log_namespace: Some(global_log_namespace.into()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            &[(key.clone().into(), schema::Definition::any())],
-        )
+        .outputs_shape(key.clone(), global_log_namespace)
         .into_iter()
         .map(move |output| OutputId {
             component: key.clone(),
