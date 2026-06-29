@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use snafu::{ResultExt, Snafu};
@@ -163,7 +163,7 @@ pub struct RemapConfig {
     /// Cache can't be `BTreeMap` or `HashMap` because of `TableRegistry`, which doesn't allow us to inspect tables inside it.
     /// And even if we allowed the inspection, the tables can be huge, resulting in a long comparison or hash computation
     /// while using `Vec` allows us to use just a shallow comparison
-    pub cache: Mutex<Vec<(CacheKey, std::result::Result<CacheValue, String>)>>,
+    pub cache: Arc<Mutex<Vec<(CacheKey, std::result::Result<CacheValue, String>)>>>,
 }
 
 impl Clone for RemapConfig {
@@ -178,7 +178,7 @@ impl Clone for RemapConfig {
             drop_on_abort: self.drop_on_abort,
             reroute_dropped: self.reroute_dropped,
             runtime: self.runtime,
-            cache: Mutex::new(Default::default()),
+            cache: Arc::clone(&self.cache),
         }
     }
 }
@@ -733,6 +733,22 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<RemapConfig>();
+    }
+
+    #[test]
+    fn clone_preserves_compile_cache() {
+        let config = RemapConfig {
+            source: Some(r#".foo = "bar""#.to_owned()),
+            ..Default::default()
+        };
+        let input_definitions = [("source".into(), schema::Definition::any())];
+
+        assert_eq!(config.cache.lock().expect("cache poisoned").len(), 0);
+        config.outputs(&Default::default(), &input_definitions);
+        assert_eq!(config.cache.lock().expect("cache poisoned").len(), 1);
+
+        let cloned = config.clone();
+        assert_eq!(cloned.cache.lock().expect("cache poisoned").len(), 1);
     }
 
     #[test]
