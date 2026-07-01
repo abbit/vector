@@ -47,6 +47,11 @@ pub enum VrlTarget {
     Trace(Value, EventMetadata),
 }
 
+#[derive(Debug)]
+pub enum VrlTargetReadOnly<'a> {
+    LogEvent(&'a Value, &'a EventMetadata),
+}
+
 pub enum TargetEvents {
     One(Event),
     Logs(TargetIter<LogEvent>),
@@ -193,6 +198,22 @@ impl VrlTarget {
         match self {
             VrlTarget::LogEvent(_, metadata) | VrlTarget::Trace(_, metadata) => metadata,
             VrlTarget::Metric { metric, .. } => metric.metadata_mut(),
+        }
+    }
+}
+
+impl<'a> VrlTargetReadOnly<'a> {
+    pub fn new(event: &'a Event) -> Self {
+        if let Event::Log(event) = event {
+            Self::LogEvent(event.value(), event.metadata())
+        } else {
+            panic!("VrlTargetReadOnly does not support metric or trace events")
+        }
+    }
+
+    fn metadata(&self) -> &EventMetadata {
+        match self {
+            VrlTargetReadOnly::LogEvent(_, metadata) => metadata,
         }
     }
 }
@@ -467,6 +488,37 @@ impl Target for VrlTarget {
     }
 }
 
+impl<'a> Target for VrlTargetReadOnly<'a> {
+    fn target_get(&self, target_path: &OwnedTargetPath) -> Result<Option<&Value>, String> {
+        match target_path.prefix {
+            PathPrefix::Event => match self {
+                VrlTargetReadOnly::LogEvent(log, _) => Ok(log.get(&target_path.path)),
+            },
+            PathPrefix::Metadata => Ok(self.metadata().value().get(&target_path.path)),
+        }
+    }
+
+    fn target_insert(
+        &mut self,
+        _target_path: &OwnedTargetPath,
+        _value: Value,
+    ) -> Result<(), String> {
+        Err(format!("VrlTargetReadOnly does not support insert"))
+    }
+
+    fn target_get_mut(&mut self, _path: &OwnedTargetPath) -> Result<Option<&mut Value>, String> {
+        Err(format!("VrlTargetReadOnly does not support get_mut"))
+    }
+
+    fn target_remove(
+        &mut self,
+        _path: &OwnedTargetPath,
+        _compact: bool,
+    ) -> Result<Option<vrl::value::Value>, String> {
+        Err(format!("VrlTargetReadOnly does not support remove"))
+    }
+}
+
 impl SecretTarget for VrlTarget {
     fn get_secret(&self, key: &str) -> Option<&str> {
         self.metadata().secrets().get_secret(key)
@@ -478,6 +530,20 @@ impl SecretTarget for VrlTarget {
 
     fn remove_secret(&mut self, key: &str) {
         self.metadata_mut().secrets_mut().remove_secret(key);
+    }
+}
+
+impl<'a> SecretTarget for VrlTargetReadOnly<'a> {
+    fn get_secret(&self, key: &str) -> Option<&str> {
+        self.metadata().secrets().get_secret(key)
+    }
+
+    fn insert_secret(&mut self, _key: &str, _value: &str) {
+        panic!("VrlTargetReadOnly does not support insert_secret")
+    }
+
+    fn remove_secret(&mut self, _key: &str) {
+        panic!("VrlTargetReadOnly does not support remove_secret")
     }
 }
 

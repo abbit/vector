@@ -11,7 +11,7 @@ use vrl::{
 use crate::{
     conditions::{Condition, Conditional, ConditionalConfig},
     config::LogNamespace,
-    event::{Event, TargetEvents, VrlTarget},
+    event::{Event, TargetEvents, VrlTarget, VrlTargetReadOnly},
     format_vrl_diagnostics,
     internal_events::VrlConditionExecutionError,
 };
@@ -88,20 +88,32 @@ pub struct Vrl {
 
 impl Vrl {
     fn run(&self, event: Event) -> (Event, RuntimeResult) {
-        let log_namespace = event
-            .maybe_as_log()
-            .map(|log| log.namespace())
-            .unwrap_or(LogNamespace::Legacy);
-        let mut target = VrlTarget::new(event, self.program.info(), false);
         // TODO: use timezone from remap config
         let timezone = TimeZone::default();
+        let mut runtime = Runtime::default();
 
-        let result = Runtime::default().resolve(&mut target, &self.program, &timezone);
-        let original_event = match target.into_events(log_namespace) {
-            TargetEvents::One(event) => event,
-            _ => panic!("Event was modified in a condition. This is an internal compiler error."),
-        };
-        (original_event, result)
+        if matches!(event, Event::Log(_)) {
+            let mut target = VrlTargetReadOnly::new(&event);
+
+            let result = runtime.resolve(&mut target, &self.program, &timezone);
+
+            (event, result)
+        } else {
+            let log_namespace = event
+                .maybe_as_log()
+                .map(|log| log.namespace())
+                .unwrap_or(LogNamespace::Legacy);
+            let mut target = VrlTarget::new(event, self.program.info(), false);
+
+            let result = runtime.resolve(&mut target, &self.program, &timezone);
+            let original_event = match target.into_events(log_namespace) {
+                TargetEvents::One(event) => event,
+                _ => {
+                    panic!("Event was modified in a condition. This is an internal compiler error.")
+                }
+            };
+            (original_event, result)
+        }
     }
 }
 
