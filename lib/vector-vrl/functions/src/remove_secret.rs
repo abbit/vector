@@ -1,5 +1,5 @@
 use vector_vrl_category::Category;
-use vrl::prelude::*;
+use vrl::{path::OwnedTargetPath, prelude::*};
 
 fn remove_secret(ctx: &mut Context, key: Value) -> std::result::Result<Value, ExpressionError> {
     let key_str = key.as_str().expect("argument must be a string");
@@ -47,10 +47,18 @@ impl Function for RemoveSecret {
     fn compile(
         &self,
         _state: &TypeState,
-        _ctx: &mut FunctionCompileContext,
+        ctx: &mut FunctionCompileContext,
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
+
+        if ctx.is_read_only_path(&OwnedTargetPath::metadata_root()) {
+            return Err(function::Error::ReadOnlyMutation {
+                context: "event secrets are read-only, and cannot be modified".to_owned(),
+            }
+            .into());
+        }
+
         Ok(RemoveSecretFn { key }.as_expr())
     }
 }

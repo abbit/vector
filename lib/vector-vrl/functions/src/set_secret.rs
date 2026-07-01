@@ -1,5 +1,5 @@
 use vector_vrl_category::Category;
-use vrl::prelude::*;
+use vrl::{path::OwnedTargetPath, prelude::*};
 
 fn set_secret(
     ctx: &mut Context,
@@ -53,11 +53,19 @@ impl Function for SetSecret {
     fn compile(
         &self,
         _state: &TypeState,
-        _ctx: &mut FunctionCompileContext,
+        ctx: &mut FunctionCompileContext,
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
         let secret = arguments.required("secret");
+
+        if ctx.is_read_only_path(&OwnedTargetPath::metadata_root()) {
+            return Err(function::Error::ReadOnlyMutation {
+                context: "event secrets are read-only, and cannot be modified".to_owned(),
+            }
+            .into());
+        }
+
         Ok(SetSecretFn { key, secret }.as_expr())
     }
 }

@@ -263,4 +263,27 @@ mod test {
             }
         }
     }
+
+    #[test]
+    fn condition_rejects_secret_mutations() {
+        for source in [
+            r#"set_secret("datadog_api_key", "secret-value") == null"#,
+            r#"remove_secret("datadog_api_key") == null"#,
+        ] {
+            let config = VrlConfig {
+                source: source.to_owned(),
+                runtime: Default::default(),
+            };
+
+            let error = config
+                .build(&Default::default(), &Default::default())
+                .expect_err("secret mutations should be rejected for read-only conditions")
+                .to_string();
+
+            assert!(
+                error.contains("read-only"),
+                "expected read-only error for {source:?}, got {error}"
+            );
+        }
+    }
 }
