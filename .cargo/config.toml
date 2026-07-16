@@ -1,6 +1,9 @@
 [alias]
 vdev = "run --quiet --package vdev --"
 
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]
+
 [env]
 # Build jemalloc assuming 64K pages so binaries also run on aarch64 hosts whose
 # kernels ship with a 64K page size (notably EL8 aarch64). On 4K-page hosts this
